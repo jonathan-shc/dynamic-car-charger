@@ -2708,3 +2708,74 @@ async def test_a_home_fix_after_the_last_contact_settles_the_question(rig):
         await c.async_reconcile()
     await hass.async_block_till_done()
     assert pressed == ["button.bike_refresh_location"]
+
+
+def _schedule_rig(hass, c, now, battery):
+    hour = timedelta(hours=1)
+    rows = [
+        {
+            "start": (now - timedelta(minutes=1) + i * hour).isoformat(),
+            "end": (now - timedelta(minutes=1) + (i + 1) * hour).isoformat(),
+            "price": 0.1 if i == 0 else 0.3,
+        }
+        for i in range(40)
+    ]
+    hass.states.async_set(
+        "sensor.electricity_price", ".1", {"unit_of_measurement": "EUR/kWh", "prices": rows}
+    )
+    hass.states.async_set("sensor.battery", str(battery), {"unit_of_measurement": "%"})
+    first = dt_util.as_local(now + timedelta(hours=3))
+    day = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[first.weekday()]
+    following = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[(first.weekday() + 1) % 7]
+    return {day: first.strftime("%H:%M"), following: first.strftime("%H:%M")}, day
+
+
+async def test_charging_ahead_for_the_schedule_does_not_stop_once_energy_flows(rig):
+    """A nearly full scooter charged ahead for the next ready-by times kept turning on and
+    off: every few seconds of charging raised the estimate past the look-ahead's minimum
+    gain, the raised target fell back to the day's target (already reached) and charging
+    stopped; the next battery report reset the estimate and it started again."""
+    hass, c, calls = rig
+    now = dt_util.utcnow().replace(second=0, microsecond=0)
+    times, day = _schedule_rig(hass, c, now, 99)
+    c.target = 80
+    with patch(
+        "custom_components.dynamic_car_charger.coordinator.dt_util.utcnow", return_value=now
+    ):
+        await c.async_change(
+            enabled=True,
+            schedule=times,
+            schedule_usage={day: 50},
+            schedule_targets={},
+            schedule_enabled=True,
+        )
+    assert c.data["look_ahead"]["target_percentage"] == 100
+    assert c.data["charging_requested"] is True
+    assert calls[-1] == "turn_on"
+    set_power(hass, 0.3)
+    for seconds in (5, 20, 35, 50):
+        with patch(
+            "custom_components.dynamic_car_charger.coordinator.dt_util.utcnow",
+            return_value=now + timedelta(seconds=seconds),
+        ):
+            await c.async_reconcile()
+        assert c.data["status"] == "charging", seconds
+        assert c.data["look_ahead"]["target_percentage"] == 100
+    assert "turn_off" not in calls
+    # The battery reaching the raised target ends it, once.
+    hass.states.async_set("sensor.battery", "100", {"unit_of_measurement": "%"})
+    with patch(
+        "custom_components.dynamic_car_charger.coordinator.dt_util.utcnow",
+        return_value=now + timedelta(seconds=65),
+    ):
+        await c.async_reconcile()
+    assert c.data["plan_status"] == "target_reached"
+    assert calls.count("turn_off") == 1
+    # And stays off at the next battery report.
+    with patch(
+        "custom_components.dynamic_car_charger.coordinator.dt_util.utcnow",
+        return_value=now + timedelta(minutes=3),
+    ):
+        await c.async_reconcile()
+    assert c.data["status"] == "target_reached"
+    assert calls.count("turn_on") == 1

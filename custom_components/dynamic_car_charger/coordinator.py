@@ -192,6 +192,8 @@ class ChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # The last battery % report while charging, to time the next one against.
         self._soc_mark: tuple[datetime, float] | None = None
         self._credit_kwh = 0.0
+        # The deadline the weekly schedule's look-ahead last raised the target for.
+        self._look_ahead_for: datetime | None = None
         self._interval_kwh = 0.0
         self._sample_time: datetime | None = None
         self._sample_power = 0.0
@@ -1783,6 +1785,14 @@ class ChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """The target by the deadline, raised where the weekly schedule's next ready-by
         times are cheaper to charge for now than later (see planner.look_ahead_level)."""
         target = self._goal_target()
+        # Once raised for this deadline the raise holds while it's still worth charging
+        # ahead for: the remaining gain shrinks as the battery fills, and that is the
+        # charge doing its job, not a reason to stop. Measured against the estimate at
+        # every tick, a few seconds of charging near the top dropped the raise again,
+        # the day's target (already reached) stopped charging, and the next battery
+        # report reset the estimate and started it again: on and off every few minutes.
+        raised = self._look_ahead_for is not None and self._look_ahead_for == self.deadline
+        self._look_ahead_for = None
         if (
             self.energy_mode
             or not self.schedule_enabled
@@ -1825,8 +1835,10 @@ class ChargerCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             taper=self._taper(),
             forecast_margin=self._forecast_margin(),
         )
-        if level < max(target, effective) + LOOK_AHEAD_MIN_POINTS:
+        floor = target if raised else max(target, effective)
+        if level < floor + LOOK_AHEAD_MIN_POINTS:
             return target
+        self._look_ahead_for = self.deadline
         level = round(level, 1)
         data["look_ahead"] = {
             "target_percentage": level,

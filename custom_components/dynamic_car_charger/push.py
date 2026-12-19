@@ -49,6 +49,13 @@ UNREACHABLE_AFTER = 10 * 60
 SHORTFALL_AFTER = 10 * 60
 # No notifications this soon after Home Assistant started: its first plans are partial.
 QUIET_AFTER_START = 5 * 60
+# Charging that starts again this soon after it was told finished is the same charge
+# topping up (or a plan going back and forth): its start and end aren't told again.
+RESUMED_QUIET = 15 * 60
+# Inputs that aren't the charger or plug: their outage is no reason to say it can't be
+# reached. The price feed going away for an hour at midnight told every vehicle's
+# charger "not reachable" while all of them worked.
+NOT_THE_CHARGER = ("price_entity", "soc_entity")
 # Apple's signed token lasts an hour; a new one is made well before.
 TOKEN_LIFETIME = 50 * 60
 
@@ -250,6 +257,12 @@ def _fingerprint(state: dict[str, Any]) -> tuple:
         state.get("windowStart"),
         state.get("windowEnd"),
     )
+
+
+def _resumed(memo: dict[str, Any]) -> bool:
+    """Whether this vehicle was told finished less than RESUMED_QUIET ago."""
+    done_at = memo.get("done_at")
+    return done_at is not None and (dt_util.utcnow() - done_at).total_seconds() < RESUMED_QUIET
 
 
 def _keep_activity_start(state: dict[str, Any], memo: dict[str, Any]) -> None:
@@ -466,28 +479,24 @@ class PushHub:
                     # token, a second start would only add a second Live Activity.
                     memo.update(started=True, fingerprint=_fingerprint(state), at=now)
                     texts = _texts(language)
-                    result = await self._send(
-                        device["start_token"],
-                        "liveactivity",
-                        {
-                            "aps": {
-                                "timestamp": int(now),
-                                "event": "start",
-                                "content-state": state,
-                                "attributes-type": "ChargeActivityAttributes",
-                                "attributes": {
-                                    "vehicle": entry_id,
-                                    "name": name,
-                                    "scooter": kind != "car",
-                                },
-                                "alert": {
-                                    "title": texts["started_title"].format(name=name),
-                                    "body": state["headline"],
-                                },
-                                "stale-date": int(now + 20 * 60),
-                            }
+                    aps = {
+                        "timestamp": int(now),
+                        "event": "start",
+                        "content-state": state,
+                        "attributes-type": "ChargeActivityAttributes",
+                        "attributes": {
+                            "vehicle": entry_id,
+                            "name": name,
+                            "scooter": kind != "car",
                         },
-                    )
+                        "stale-date": int(now + 20 * 60),
+                    }
+                    if not _resumed(memo):
+                        aps["alert"] = {
+                            "title": texts["started_title"].format(name=name),
+                            "body": state["headline"],
+                        }
+                    result = await self._send(device["start_token"], "liveactivity", {"aps": aps})
                     if result in (400, 410):
                         device.pop("start_token", None)
                         changed = True
@@ -543,7 +552,10 @@ class PushHub:
         previous = memo.get("status")
         # A charger that doesn't answer, or can't be reached: only told once it lasts. The
         # Wallbox cloud drops out for seconds now and then, and that is no problem.
-        unreachable = data.get("error_code") == "input_unavailable" or status == "control_error"
+        missing = str(data.get("error") or "").split(" ", 1)[0]
+        unreachable = status == "control_error" or (
+            data.get("error_code") == "input_unavailable" and missing not in NOT_THE_CHARGER
+        )
         if unreachable:
             memo.setdefault("unreachable_since", now)
         else:
@@ -655,15 +667,21 @@ class PushHub:
         if status == "charging" and previous not in ACTIVE and self._wants(device, "started"):
             if device.get("start_token"):
                 return  # the Live Activity's start already says so, with its own alert
+            if _resumed(memo):
+                return
             alert = {
                 "title": texts["started_title"].format(name=name),
                 "body": texts["started_body"].format(target=target, soc=soc),
             }
             await self._alert(device, "started", alert, entry_id)
-        elif status == "target_reached" and memo.get("charge_seen") and self._wants(device, "done"):
+        elif status == "target_reached" and memo.get("charge_seen"):
             # Once per charge seen charging: the plan returns to "target reached" after every
             # blip, also after a restart, when nothing is remembered.
             memo.pop("charge_seen", None)
+            resumed = _resumed(memo)
+            memo["done_at"] = now
+            if resumed or not self._wants(device, "done"):
+                return
             alert = {
                 "title": texts["done_title"].format(name=name),
                 "body": texts["done_body"].format(soc=soc),
