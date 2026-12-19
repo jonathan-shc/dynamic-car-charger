@@ -408,6 +408,31 @@ async def test_a_charger_gone_for_a_moment_says_nothing_but_one_that_stays_gone_
     assert [kind for kind, _ in alerts(hub)] == ["problem"]
 
 
+async def test_prices_gone_for_an_hour_is_not_a_charger_that_cant_be_reached(hub):
+    hub.register("phone", {"device_token": "dev", "alerts": True})
+    full = plan("target_reached", car_connected=True)
+    await hub.async_vehicle_update("car", "Auto", full, 0, "car")
+    no_prices = plan(
+        "input_error", error_code="input_unavailable", error="price_entity is unavailable"
+    )
+    await hub.async_vehicle_update("car", "Auto", no_prices, 0, "car")
+    later = dt_util.utcnow() + timedelta(minutes=30)
+    with patch("custom_components.dynamic_car_charger.push.dt_util.utcnow", return_value=later):
+        await hub.async_vehicle_update("car", "Auto", no_prices, 0, "car")
+    assert alerts(hub) == []
+    # The charger's own power reading gone that long still is.
+    no_power = plan(
+        "input_error", error_code="input_unavailable", error="power_entity is unavailable"
+    )
+    await hub.async_vehicle_update("car", "Auto", no_power, 0, "car")
+    with patch(
+        "custom_components.dynamic_car_charger.push.dt_util.utcnow",
+        return_value=later + timedelta(minutes=11),
+    ):
+        await hub.async_vehicle_update("car", "Auto", no_power, 0, "car")
+    assert [kind for kind, _ in alerts(hub)] == ["problem"]
+
+
 async def test_target_reached_is_told_once_per_charge(hub):
     hub.register("phone", {"device_token": "dev", "alerts": True})
     now = dt_util.utcnow()
@@ -418,6 +443,33 @@ async def test_target_reached_is_told_once_per_charge(hub):
         await hub.async_vehicle_update("car", "Auto", status, 0, "car")
     assert [kind for kind, _ in alerts(hub)] == ["done"]
     # The next charge finishing is told again.
-    await hub.async_vehicle_update("car", "Auto", charging, 10, "car")
-    await hub.async_vehicle_update("car", "Auto", full, 0, "car")
+    later = now + timedelta(hours=2)
+    with patch("custom_components.dynamic_car_charger.push.dt_util.utcnow", return_value=later):
+        await hub.async_vehicle_update("car", "Auto", charging, 10, "car")
+        await hub.async_vehicle_update("car", "Auto", full, 0, "car")
     assert [kind for kind, _ in alerts(hub)] == ["done", "started", "done"]
+
+
+async def test_charging_that_goes_on_and_off_is_not_told_every_time(hub):
+    """A plan going back and forth near a full battery started and finished the same
+    charge every few minutes, and every start and finish was a notification."""
+    hub.register("phone", {"start_token": "start", "device_token": "dev", "alerts": True})
+    now = dt_util.utcnow()
+    charging = plan("charging", now, now + timedelta(hours=1))
+    full = plan("target_reached")
+    for minute in range(0, 30, 3):
+        moment = now + timedelta(minutes=minute)
+        with patch(
+            "custom_components.dynamic_car_charger.push.dt_util.utcnow", return_value=moment
+        ):
+            await hub.async_vehicle_update("scooter", "Scooter", charging, 0.3, "scooter")
+            await hub.async_vehicle_update("scooter", "Scooter", full, 0, "scooter")
+    starts = [
+        payload["aps"]
+        for _, kind, payload in hub.sent
+        if kind == "liveactivity" and payload["aps"].get("event") == "start"
+    ]
+    # The Live Activity still follows each run, but only the first start says so.
+    assert len(starts) == 10
+    assert ["alert" in aps for aps in starts] == [True] + [False] * 9
+    assert [kind for kind, _ in alerts(hub)] == ["done"]
